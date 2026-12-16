@@ -1,0 +1,96 @@
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm-audit:
+    name: npm audit (critical, prod deps)
+    runs-on: ubuntu-latest
+    # Reports only for now. Flip to blocking (remove continue-on-error)
+    # once the baseline is clean.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Audit every lockfile (excluding node_modules)
+        shell: bash
+        run: |
+          status=0
+          while IFS= read -r lock; do
+            dir=$(dirname "$lock")
+            echo "::group::audit $lock"
+            if [ "$(basename "$lock")" = "package-lock.json" ]; then
+              (cd "$dir" && npm audit --omit=dev --audit-level=critical) || status=1
+            elif [ ! -f "$dir/package-lock.json" ]; then
+              # yarn.lock only: convert via npm's lockfile-only resolution
+              (cd "$dir" && npm install --package-lock-only --ignore-scripts --no-audit >/dev/null 2>&1 && npm audit --omit=dev --audit-level=critical) || status=1
+            fi
+            echo "::endgroup::"
+          done < <(find . -maxdepth 3 \( -name package-lock.json -o -name yarn.lock \) -not -path '*/node_modules/*')
+          exit $status
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+  trivy:
+    name: trivy filesystem scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0' # report only for now
+          format: sarif
+          output: trivy-results.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+  codeql:
+    name: CodeQL (javascript-typescript)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:javascript-typescript
